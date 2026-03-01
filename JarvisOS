@@ -1,0 +1,518 @@
+jarvisos-backend/
+  docker-compose.yml
+  Dockerfile
+  requirements.txt
+  .env.example
+  app/
+    __init__.py
+    main.py
+    db.py
+    models.py
+    auth.py
+    schemas.py
+services:
+  db:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: jarvisos
+    ports:
+      - "5432:5432"
+    volumes:
+      - jarvisos_pgdata:/var/lib/postgresql/data
+
+  api:
+    build: .
+    env_file:
+      - .env
+    depends_on:
+      - db
+    ports:
+      - "8000:8000"
+    command: >
+      sh -c "uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload"
+
+volumes:
+  jarvisos_pgdata:
+FROM python:3.12-slim
+
+WORKDIR /app
+
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+
+COPY app ./app
+
+EXPOSE 8000
+fastapi==0.115.0
+uvicorn[standard]==0.30.6
+SQLAlchemy==2.0.34
+psycopg2-binary==2.9.9
+python-dotenv==1.0.1
+PyJWT==2.9.0
+pydantic==2.8.2
+
+DATABASE_URL=postgresql+psycopg2://postgres:postgres@db:5432/jarvisos
+JWT_SECRET=dev-secret-change-me
+JWT_ALG=HS256
+
+# empty on purpose
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+
+import os
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker, DeclarativeBase
+
+DATABASE_URL = os.getenv(
+    "DATABASE_URL",
+    "postgresql+psycopg2://postgres:postgres@localhost:5432/jarvisos"
+)
+
+engine = create_engine(DATABASE_URL, pool_pre_ping=True)
+SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False)
+
+class Base(DeclarativeBase):
+    pass
+
+def get_db():
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
+
+from sqlalchemy import String, Text, DateTime, ForeignKey, UniqueConstraint, Float
+from sqlalchemy.orm import Mapped, mapped_column, relationship
+from sqlalchemy.sql import func
+from .db import Base
+
+class Entity(Base):
+    __tablename__ = "entities"
+    __table_args__ = (
+        UniqueConstraint("user_id", "key", name="uq_entities_user_key"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(index=True)
+
+    # stable identifiers: app:slack, sender:cto, focus:session, user:self, etc.
+    key: Mapped[str] = mapped_column(String(255), nullable=False)
+    label: Mapped[str] = mapped_column(String(255), nullable=False)
+    type: Mapped[str] = mapped_column(String(64), nullable=False, default="generic")
+
+    meta_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    created_at: Mapped[DateTime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[DateTime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+
+class Edge(Base):
+    __tablename__ = "edges"
+    __table_args__ = (
+        UniqueConstraint("user_id", "from_entity_id", "to_entity_id", "relation", name="uq_edges_user_from_to_rel"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(index=True)
+
+    from_entity_id: Mapped[int] = mapped_column(ForeignKey("entities.id", ondelete="CASCADE"), index=True)
+    to_entity_id: Mapped[int] = mapped_column(ForeignKey("entities.id", ondelete="CASCADE"), index=True)
+
+    # relation examples: "high_priority_for", "interrupts_focus"
+    relation: Mapped[str] = mapped_column(String(64), nullable=False)
+
+    # belief strength/confidence in [0,1]
+    weight: Mapped[float] = mapped_column(Float, nullable=False, default=1.0)
+
+    note: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[DateTime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+    from_entity = relationship("Entity", foreign_keys=[from_entity_id])
+    to_entity = relationship("Entity", foreign_keys=[to_entity_id])
+
+import os
+import jwt
+from fastapi import Header
+
+JWT_SECRET = os.getenv("JWT_SECRET", "dev-secret-change-me")
+JWT_ALG = os.getenv("JWT_ALG", "HS256")
+
+def get_user_id_from_auth(authorization: str | None) -> int:
+    """
+    Stub behavior:
+      - If Authorization: Bearer <jwt> is present and decodes, use payload["user_id"]
+      - Otherwise default to 1
+    """
+    if not authorization:
+        return 1
+
+    parts = authorization.split()
+    if len(parts) != 2 or parts[0].lower() != "bearer":
+        return 1
+
+    token = parts[1]
+    try:
+        payload = jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALG])
+        user_id = payload.get("user_id")
+        return int(user_id) if user_id is not None else 1
+    except Exception:
+        return 1
+
+def current_user_id(authorization: str | None = Header(default=None)) -> int:
+    return get_user_id_from_auth(authorization)
+
+from pydantic import BaseModel, Field
+from typing import Literal
+
+AutonomyLevel = Literal["observe", "assist", "autonomous"]
+ReinforcementType = Literal["positive", "negative"]
+
+class FocusDecisionIn(BaseModel):
+    app: str
+    sender: str
+    focus_active: bool
+    autonomy_level: AutonomyLevel = Field("assist")
+
+class FocusDecisionOut(BaseModel):
+    action: Literal["allow", "block"]
+    combined_score: float
+
+    # debug fields for predictability
+    interrupt_weight: float
+    sender_priority_weight: float
+    autonomy_multiplier: float
+
+class ReinforceIn(BaseModel):
+    from_key: str
+    to_key: str
+    relation: str
+    reinforcement: ReinforcementType
+    amount: float = Field(0.1, ge=0.0, le=1.0, description="Learning rate step in [0,1]. Default 0.1")
+
+class ReinforceOut(BaseModel):
+    edge_id: int
+    from_key: str
+    to_key: str
+    relation: str
+    before: float
+    after: float
+
+class DecayIn(BaseModel):
+    days: int = Field(1, ge=1, le=365, description="How many daily steps to apply")
+    rate: float = Field(0.02, ge=0.0, le=1.0, description="Daily decay rate toward 0.5. Default 0.02")
+
+class DecayOut(BaseModel):
+    days: int
+    rate: float
+    edges_updated: int
+
+from fastapi import FastAPI, Depends
+from sqlalchemy.orm import Session
+from sqlalchemy import select, text
+
+from .db import Base, engine, get_db
+from .models import Entity, Edge
+from .schemas import (
+    FocusDecisionIn, FocusDecisionOut,
+    ReinforceIn, ReinforceOut,
+    DecayIn, DecayOut,
+)
+from .auth import current_user_id
+
+app = FastAPI(title="JarvisOS Backend Skeleton")
+
+# --------------------
+# Helpers
+# --------------------
+
+def clamp01(x: float) -> float:
+    x = float(x)
+    return 0.0 if x < 0.0 else 1.0 if x > 1.0 else x
+
+def get_or_create_entity(db: Session, user_id: int, key: str, label: str, type_: str) -> Entity:
+    stmt = select(Entity).where(Entity.user_id == user_id, Entity.key == key)
+    ent = db.execute(stmt).scalar_one_or_none()
+    if ent:
+        if ent.label != label:
+            ent.label = label
+        if ent.type != type_:
+            ent.type = type_
+        return ent
+
+    ent = Entity(user_id=user_id, key=key, label=label, type=type_)
+    db.add(ent)
+    db.flush()  # assign ID
+    return ent
+
+def upsert_edge(db: Session, user_id: int, from_id: int, to_id: int, relation: str, weight: float) -> Edge:
+    stmt = select(Edge).where(
+        Edge.user_id == user_id,
+        Edge.from_entity_id == from_id,
+        Edge.to_entity_id == to_id,
+        Edge.relation == relation,
+    )
+    edge = db.execute(stmt).scalar_one_or_none()
+    if edge:
+        edge.weight = float(weight)
+        return edge
+
+    edge = Edge(
+        user_id=user_id,
+        from_entity_id=from_id,
+        to_entity_id=to_id,
+        relation=relation,
+        weight=float(weight),
+    )
+    db.add(edge)
+    db.flush()
+    return edge
+
+def get_entity_by_key(db: Session, user_id: int, key: str) -> Entity | None:
+    return db.execute(
+        select(Entity).where(Entity.user_id == user_id, Entity.key == key)
+    ).scalar_one_or_none()
+
+def get_edge_weight(db: Session, user_id: int, from_key: str, to_key: str, relation: str) -> float:
+    from_ent = get_entity_by_key(db, user_id, from_key)
+    to_ent = get_entity_by_key(db, user_id, to_key)
+    if not from_ent or not to_ent:
+        return 0.0
+
+    w = db.execute(
+        select(Edge.weight).where(
+            Edge.user_id == user_id,
+            Edge.from_entity_id == from_ent.id,
+            Edge.to_entity_id == to_ent.id,
+            Edge.relation == relation,
+        )
+    ).scalar_one_or_none()
+
+    return float(w) if w is not None else 0.0
+
+def get_or_create_edge_by_keys(db: Session, user_id: int, from_key: str, to_key: str, relation: str) -> Edge:
+    """
+    If edge does not exist, create it with weight 0.5 (neutral).
+    If entities do not exist, create minimal placeholder entities.
+    """
+    from_ent = get_entity_by_key(db, user_id, from_key)
+    if not from_ent:
+        from_ent = get_or_create_entity(db, user_id, from_key, from_key, "generic")
+
+    to_ent = get_entity_by_key(db, user_id, to_key)
+    if not to_ent:
+        to_ent = get_or_create_entity(db, user_id, to_key, to_key, "generic")
+
+    edge = db.execute(
+        select(Edge).where(
+            Edge.user_id == user_id,
+            Edge.from_entity_id == from_ent.id,
+            Edge.to_entity_id == to_ent.id,
+            Edge.relation == relation,
+        )
+    ).scalar_one_or_none()
+
+    if edge:
+        return edge
+
+    edge = Edge(
+        user_id=user_id,
+        from_entity_id=from_ent.id,
+        to_entity_id=to_ent.id,
+        relation=relation,
+        weight=0.5,
+    )
+    db.add(edge)
+    db.flush()
+    return edge
+
+# --------------------
+# Seeding: exactly 3 test beliefs (idempotent)
+# --------------------
+
+def seed_test_beliefs(db: Session, user_id: int) -> None:
+    """
+    Seeds exactly:
+      CTO → high_priority_for → User (0.9)
+      Slack → interrupts_focus → FocusSession (0.6)
+      Instagram → interrupts_focus → FocusSession (0.85)
+    """
+    cto = get_or_create_entity(db, user_id, "sender:cto", "CTO", "sender")
+    user = get_or_create_entity(db, user_id, "user:self", "User", "user")
+
+    slack = get_or_create_entity(db, user_id, "app:slack", "Slack", "app")
+    insta = get_or_create_entity(db, user_id, "app:instagram", "Instagram", "app")
+    focus = get_or_create_entity(db, user_id, "focus:session", "FocusSession", "focus")
+
+    upsert_edge(db, user_id, cto.id, user.id, "high_priority_for", 0.9)
+    upsert_edge(db, user_id, slack.id, focus.id, "interrupts_focus", 0.6)
+    upsert_edge(db, user_id, insta.id, focus.id, "interrupts_focus", 0.85)
+
+# --------------------
+# Predictable scoring
+# --------------------
+
+AUTONOMY_MULT = {
+    "observe": 0.25,
+    "assist": 0.50,
+    "autonomous": 0.75,
+}
+
+def score_event(interrupt_w: float, priority_w: float, autonomy_mult: float, focus_active: bool) -> float:
+    """
+    Deterministic formula:
+
+    If focus not active:
+      score = priority_w
+
+    If focus active:
+      score = priority_w - interrupt_w * (1 - autonomy_mult)
+
+    Allow threshold:
+      score >= 0.50
+    """
+    interrupt_w = clamp01(interrupt_w)
+    priority_w = clamp01(priority_w)
+    autonomy_mult = clamp01(autonomy_mult)
+
+    if not focus_active:
+        return priority_w
+
+    return priority_w - (interrupt_w * (1.0 - autonomy_mult))
+
+# --------------------
+# Reinforcement + Decay
+# --------------------
+
+def apply_reinforcement(weight: float, reinforcement: str, amount: float) -> float:
+    """
+    Deterministic update:
+      positive: w <- w + a*(1-w)
+      negative: w <- w - a*(w)
+    """
+    w = clamp01(weight)
+    a = clamp01(amount)
+
+    if reinforcement == "positive":
+        w2 = w + a * (1.0 - w)
+    else:
+        w2 = w - a * (w)
+
+    return clamp01(w2)
+
+def apply_decay(weight: float, rate: float, days: int) -> float:
+    """
+    Deterministic daily decay toward 0.5:
+      w <- w*(1-r) + 0.5*r
+    repeated 'days' times.
+    """
+    w = clamp01(weight)
+    r = clamp01(rate)
+    d = int(days)
+
+    for _ in range(d):
+        w = (w * (1.0 - r)) + (0.5 * r)
+        w = clamp01(w)
+
+    return w
+
+# --------------------
+# Startup: create tables + dev-friendly ALTERs
+# --------------------
+
+@app.on_event("startup")
+def startup():
+    Base.metadata.create_all(bind=engine)
+    # dev convenience if you created tables before weight/constraint existed
+    with engine.begin() as conn:
+        conn.execute(text("ALTER TABLE edges ADD COLUMN IF NOT EXISTS weight DOUBLE PRECISION NOT NULL DEFAULT 1.0"))
+        # Note: Some Postgres versions may not like "IF NOT EXISTS" for constraints depending on environment.
+        # If this line errors in your setup, reset the db volume (docker compose down -v) and restart.
+        conn.execute(text(
+            "DO $$ BEGIN "
+            "IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'uq_edges_user_from_to_rel') THEN "
+            "ALTER TABLE edges ADD CONSTRAINT uq_edges_user_from_to_rel UNIQUE (user_id, from_entity_id, to_entity_id, relation); "
+            "END IF; "
+            "END $$;"
+        ))
+
+# --------------------
+# Endpoints
+# --------------------
+
+@app.post("/focus/decision", response_model=FocusDecisionOut)
+def focus_decision(
+    body: FocusDecisionIn,
+    user_id: int = Depends(current_user_id),
+    db: Session = Depends(get_db),
+):
+    # Ensure the 3 test beliefs exist
+    seed_test_beliefs(db, user_id)
+    db.commit()
+
+    app_key = f"app:{body.app.strip().lower()}"
+    sender_key = f"sender:{body.sender.strip().lower()}"
+    focus_key = "focus:session"
+    user_key = "user:self"
+
+    interrupt_w = get_edge_weight(db, user_id, app_key, focus_key, "interrupts_focus")
+    priority_w = get_edge_weight(db, user_id, sender_key, user_key, "high_priority_for")
+    autonomy_mult = AUTONOMY_MULT[body.autonomy_level]
+
+    combined = score_event(interrupt_w, priority_w, autonomy_mult, body.focus_active)
+    action = "allow" if combined >= 0.50 else "block"
+
+    return FocusDecisionOut(
+        action=action,
+        combined_score=float(round(combined, 4)),
+        interrupt_weight=float(round(interrupt_w, 4)),
+        sender_priority_weight=float(round(priority_w, 4)),
+        autonomy_multiplier=float(round(autonomy_mult, 4)),
+    )
+
+
+@app.post("/belief/reinforce", response_model=ReinforceOut)
+def reinforce_belief(
+    body: ReinforceIn,
+    user_id: int = Depends(current_user_id),
+    db: Session = Depends(get_db),
+):
+    seed_test_beliefs(db, user_id)
+
+    edge = get_or_create_edge_by_keys(db, user_id, body.from_key, body.to_key, body.relation)
+
+    before = float(edge.weight)
+    edge.weight = apply_reinforcement(edge.weight, body.reinforcement, body.amount)
+
+    db.commit()
+    db.refresh(edge)
+
+    return ReinforceOut(
+        edge_id=edge.id,
+        from_key=body.from_key,
+        to_key=body.to_key,
+        relation=body.relation,
+        before=round(before, 4),
+        after=round(float(edge.weight), 4),
+    )
+
+
+@app.post("/belief/decay", response_model=DecayOut)
+def decay_beliefs(
+    body: DecayIn,
+    user_id: int = Depends(current_user_id),
+    db: Session = Depends(get_db),
+):
+    seed_test_beliefs(db, user_id)
+
+    edges = db.execute(select(Edge).where(Edge.user_id == user_id)).scalars().all()
+    updated = 0
+
+    for e in edges:
+        new_w = apply_decay(e.weight, body.rate, body.days)
+        if float(new_w) != float(e.weight):
+            e.weight = float(new_w)
+            updated += 1
+
+    db.commit()
+
+    return DecayOut(days=body.days, rate=float(body.rate), edges_updated=updated)
